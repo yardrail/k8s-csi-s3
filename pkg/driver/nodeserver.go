@@ -76,19 +76,42 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID missing in request")
 	}
-	if len(stagingTargetPath) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "Staging Target path missing in request")
-	}
 	if len(targetPath) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Target path missing in request")
 	}
 
+	// CSI inline ephemeral volume: no staging path, mount directly to target.
+	if len(stagingTargetPath) == 0 {
+		notMnt, err := checkMount(targetPath)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if !notMnt {
+			return &csi.NodePublishVolumeResponse{}, nil
+		}
+		bucketName, prefix := bucketPrefixFromContext(req.VolumeContext, volumeID)
+		s3Client, err := s3.NewClientFromSecret(req.GetSecrets())
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize S3 client: %s", err)
+		}
+		meta := getMeta(bucketName, prefix, req.VolumeContext)
+		m, err := mounter.New(meta, s3Client.Config)
+		if err != nil {
+			return nil, err
+		}
+		glog.V(3).Infof("Ephemeral volume %v: mounting %v/%v to %v", volumeID, bucketName, prefix, targetPath)
+		if err := m.Mount(targetPath, volumeID); err != nil {
+			return nil, err
+		}
+		return &csi.NodePublishVolumeResponse{}, nil
+	}
+
+	// PV/PVC flow: bind-mount from staging path.
 	notMnt, err := checkMount(stagingTargetPath)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if notMnt {
-		// Staged mount is dead by some reason. Revive it
 		bucketName, prefix := volumeIDToBucketPrefix(volumeID)
 		s3Client, err := s3.NewClientFromSecret(req.GetSecrets())
 		if err != nil {
@@ -112,7 +135,6 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
 
-	// TODO: Implement readOnly & mountFlags
 	readOnly := req.GetReadonly()
 	mountFlags := req.GetVolumeCapability().GetMount().GetMountFlags()
 	attrib := req.GetVolumeContext()
@@ -145,7 +167,7 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 		return nil, status.Error(codes.InvalidArgument, "Target path missing in request")
 	}
 
-	if err := mounter.Unmount(targetPath); err != nil {
+	if err := mounter.FuseUnmount(targetPath); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	glog.V(4).Infof("s3: volume %s has been unmounted.", volumeID)
@@ -255,6 +277,13 @@ func (ns *nodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoReque
 
 func (ns *nodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "NodeGetVolumeStats is not implemented")
+}
+
+func bucketPrefixFromContext(ctx map[string]string, volumeID string) (string, string) {
+	if b := ctx["bucketName"]; b != "" {
+		return b, ctx["prefix"]
+	}
+	return volumeIDToBucketPrefix(volumeID)
 }
 
 func checkMount(targetPath string) (bool, error) {
