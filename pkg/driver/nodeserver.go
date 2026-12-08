@@ -169,24 +169,36 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 		return nil, status.Error(codes.InvalidArgument, "Target path missing in request")
 	}
 
-	notMnt, err := mount.New("").IsLikelyNotMountPoint(targetPath)
-	if err != nil && !os.IsNotExist(err) {
+	if err := unmountIfMounted(mount.New(""), targetPath); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
-	}
-	if err == nil && !notMnt {
-		if err := mount.New("").Unmount(targetPath); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
 	}
 	released, err := mounter.WaitForUnitStopped(volumeID, targetPath, unpublishTimeout())
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if released {
-		mounter.RemoveTempDir(volumeID)
+		mounter.ReleaseVolume(volumeID)
 	}
 	glog.V(4).Infof("s3: volume %s has been unmounted from %s.", volumeID, targetPath)
 	return &csi.NodeUnpublishVolumeResponse{}, nil
+}
+
+// unmountIfMounted unmounts path if it is a mount point, including a FUSE mount
+// whose daemon is gone. A missing path is not an error.
+func unmountIfMounted(m mount.Interface, path string) error {
+	notMnt, err := m.IsLikelyNotMountPoint(path)
+	switch {
+	case os.IsNotExist(err):
+		return nil
+	case mount.IsCorruptedMnt(err):
+		// dead FUSE daemon: still mounted, unmount below
+	case err != nil:
+		return err
+	case notMnt:
+		return nil
+	}
+	glog.V(3).Infof("Unmounting %v", path)
+	return m.Unmount(path)
 }
 
 func unpublishTimeout() time.Duration {
@@ -252,20 +264,31 @@ func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 
 	proc, err := mounter.FindFuseMountProcess(stagingTargetPath)
 	if err != nil {
-		return nil, err
+		return nil, status.Error(codes.Internal, err.Error())
 	}
-	exists := false
-	if proc == nil {
-		exists, err = mounter.SystemdUnmount(volumeID)
-		if exists && err != nil {
-			return nil, err
+	if proc != nil {
+		// The mounter runs inside this container (no systemd): unmount and wait for it.
+		if err := mounter.FuseUnmount(stagingTargetPath); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
 		}
+		mounter.ReleaseVolume(volumeID)
+		return &csi.NodeUnstageVolumeResponse{}, nil
 	}
-	if !exists {
-		err = mounter.FuseUnmount(stagingTargetPath)
+
+	// The mounter runs in a systemd unit on the host. Unmount the staging path here,
+	// as root, rather than stopping the unit: the mounter then flushes dirty data and
+	// exits on its own. Stopping the unit makes the mounter unmount itself, which it
+	// can't do unprivileged under /var/lib/kubelet, and systemd kills it after
+	// TimeoutStopSec with the data still unflushed.
+	if err := unmountIfMounted(mount.New(""), stagingTargetPath); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if err == nil {
-		mounter.RemoveTempDir(volumeID)
+	released, err := mounter.WaitForUnitStopped(volumeID, stagingTargetPath, unpublishTimeout())
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if released {
+		mounter.ReleaseVolume(volumeID)
 	}
 	glog.V(4).Infof("s3: volume %s has been unmounted from stage path %v.", volumeID, stagingTargetPath)
 

@@ -89,41 +89,6 @@ func Unmount(path string) error {
 	return nil
 }
 
-// SystemdUnmount stops the systemd unit that runs the mounter for volumeID, if one is active.
-func SystemdUnmount(volumeID string) (bool, error) {
-	conn, err := systemd.New()
-	if err != nil {
-		glog.Errorf("Failed to connect to systemd dbus service: %v", err)
-		return false, err
-	}
-	defer conn.Close()
-	unitNames := systemdUnitNames(volumeID)
-	units, err := conn.ListUnitsByNames(unitNames)
-	glog.Infof("Got %v", units)
-	if err != nil {
-		glog.Errorf("Failed to list systemd units by name %v: %v", unitNames, err)
-		return false, err
-	}
-	for _, unit := range units {
-		if unit.ActiveState == "inactive" || unit.ActiveState == "failed" {
-			continue
-		}
-
-		resCh := make(chan string, 1)
-
-		_, err = conn.StopUnit(unit.Name, "replace", resCh)
-		if err != nil {
-			glog.Errorf("Failed to stop systemd unit (%s): %v", unit.Name, err)
-			return false, err
-		}
-
-		res := <-resCh // wait until is stopped
-		glog.Infof("Systemd unit is stopped with result (%s): %s", unit.Name, res)
-	}
-
-	return true, nil
-}
-
 // unitConn is the part of the systemd D-Bus connection used to inspect mounter units.
 type unitConn interface {
 	GetUnitProperties(unit string) (map[string]interface{}, error)
@@ -142,8 +107,11 @@ var unitPollInterval = 500 * time.Millisecond
 // bind mount of it: the unit keeps serving the staging path until
 // NodeUnstageVolume stops it, so it is not waited for here.
 //
+// NodeUnstageVolume passes the staging path as target, so there it waits for
+// the PV's unit after unmounting the staging path.
+//
 // released reports that, afterwards, no unit for volumeID is active anywhere,
-// so per-volume state such as the gcsfuse temp directory can be removed.
+// so per-volume state can be removed with ReleaseVolume.
 func WaitForUnitStopped(volumeID, target string, timeout time.Duration) (released bool, err error) {
 	conn, err := systemd.New()
 	if err != nil {
@@ -161,7 +129,7 @@ func waitForUnitsAtTarget(conn unitConn, unitNames []string, target string, dead
 			continue // unit gone (CollectMode=inactive-or-failed) or already stopped
 		}
 		if unitTarget := activeUnitTarget(conn, unitName); unitTarget != "" && unitTarget != target {
-			glog.Infof("unit %s serves %s, not %s: left for NodeUnstageVolume", unitName, unitTarget, target)
+			glog.Infof("Unit %s serves %s, not %s: left for NodeUnstageVolume", unitName, unitTarget, target)
 			released = false
 			continue
 		}
@@ -177,7 +145,7 @@ func waitForUnitsAtTarget(conn unitConn, unitNames []string, target string, dead
 func activeUnitTarget(conn unitConn, unitName string) string {
 	props, err := conn.GetUnitTypeProperties(unitName, "Service")
 	if err != nil {
-		glog.Warningf("unable to read ExecStart of %s, waiting for it: %v", unitName, err)
+		glog.Warningf("Unable to read ExecStart of %s, waiting for it: %v", unitName, err)
 		return ""
 	}
 	return execStartTarget(props["ExecStart"])
@@ -195,7 +163,7 @@ func waitForUnitStopped(conn unitConn, unitName string, deadline time.Time, time
 			return nil // unit gone (CollectMode=inactive-or-failed)
 		}
 		if !unitActive(props) {
-			glog.Infof("unit %s stopped (state %q)", unitName, props["ActiveState"])
+			glog.Infof("Unit %s stopped (state %q)", unitName, props["ActiveState"])
 			return nil
 		}
 		if time.Now().After(deadline) {
