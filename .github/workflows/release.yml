@@ -1,21 +1,65 @@
 name: Release
 
+# Tag v<upstream-version>-<our-features>, e.g. v0.43.7-gcsfuse. The tag must match
+# deploy/helm/csi-s3/Chart.yaml version and appVersion, and Makefile VERSION.
 on:
   push:
-    tags:
-    - "v*"
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/csi-s3-driver
+  CHART_REPO: oci://ghcr.io/${{ github.repository_owner }}/charts
 
 jobs:
-
-  build:
+  release:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
 
-    - name: Push Docker
-      run: (echo '${{ secrets.REGISTRY_KEY }}' | docker login --username json_key --password-stdin cr.yandex) && make push
+      - name: Check version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          chart_version=$(awk '/^version:/{print $2}' deploy/helm/csi-s3/Chart.yaml)
+          app_version=$(awk '/^appVersion:/{print $2}' deploy/helm/csi-s3/Chart.yaml)
+          make_version=$(awk -F'?= ' '/^VERSION \?=/{print $2}' Makefile)
+          values_image=$(awk '/^  csi:/{print $2}' deploy/helm/csi-s3/values.yaml)
+          for v in "$chart_version" "$app_version" "$make_version"; do
+            [ "$v" = "$version" ] || { echo "::error::tag $version != $v"; exit 1; }
+          done
+          [ "$values_image" = "$IMAGE:$version" ] || { echo "::error::values images.csi is $values_image, want $IMAGE:$version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-    - uses: "marvinpinto/action-automatic-releases@latest"
-      with:
-        repo_token: "${{ secrets.GITHUB_TOKEN }}"
-        prerelease: false
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - uses: azure/setup-helm@v5
+      - name: Push chart
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm package deploy/helm/csi-s3 -d dist
+          helm push "dist/csi-s3-${{ steps.version.outputs.version }}.tgz" "$CHART_REPO"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          v=${{ steps.version.outputs.version }}
+          gh release create "$GITHUB_REF_NAME" "dist/csi-s3-$v.tgz" --title "$GITHUB_REF_NAME" --notes "Image: \`$IMAGE:$v\` (linux/amd64, linux/arm64)
+          Chart: \`helm install csi-s3 $CHART_REPO/csi-s3 --version $v\`"
