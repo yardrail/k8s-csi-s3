@@ -147,7 +147,7 @@ To do that you should omit `storageClassName` in the `PersistentVolumeClaim` and
 
 We **strongly recommend** to use the default mounter which is [GeeseFS](https://github.com/yandex-cloud/geesefs).
 
-However there is also support for two other backends: [s3fs](https://github.com/s3fs-fuse/s3fs-fuse) and [rclone](https://rclone.org/commands/rclone_mount).
+However there is also support for other backends: [s3fs](https://github.com/s3fs-fuse/s3fs-fuse), [rclone](https://rclone.org/commands/rclone_mount) and, for Google Cloud Storage, [gcsfuse](https://github.com/GoogleCloudPlatform/gcsfuse).
 
 The mounter can be set as a parameter in the storage class. You can also create multiple storage classes for each mounter if you like.
 
@@ -179,6 +179,31 @@ You can check POSIX compatibility matrix here: https://github.com/yandex-cloud/g
 * Bad performance for big files, okayish performance for small files
 * Doesn't create directory objects like s3fs or GeeseFS
 * May hang :-)
+
+#### gcsfuse
+
+[gcsfuse](https://github.com/GoogleCloudPlatform/gcsfuse) mounts Google Cloud Storage buckets through the GCS native API. Use it instead of GeeseFS on GCS: the S3-compatible API of GCS cannot modify existing objects over 5 MiB.
+
+* Authenticates with the node's Google service account (Application Default Credentials from the metadata server). No secret is needed. Grant the node's service account `roles/storage.objectUser` on the bucket
+* Only for CSI inline volumes and pre-provisioned PVs. Dynamic provisioning still needs S3 credentials
+* Runs as a systemd unit on the host, like GeeseFS. `--no-systemd` in `options` runs it inside the driver container
+* `prefix` is mounted with `--only-dir`. A read-only inline volume is mounted with `-o ro`
+* Defaults, which `options` can override: `--implicit-dirs -o allow_other --uid 65534 --gid 65534 --file-mode 0777 --dir-mode 0777 --rename-dir-limit 200000`
+* Options naming host files (`--log-file`, `--cache-dir`, `--temp-dir`, `--key-file`, `--config-file`) are dropped unless `--no-systemd` is set
+* A write is in the bucket once `close` returns. Writes to existing objects are staged on the node's disk, under the driver's plugin directory
+
+```yaml
+volumes:
+  - name: data
+    csi:
+      driver: ru.yandex.s3.csi
+      volumeAttributes:
+        mounter: gcsfuse
+        bucketName: my-bucket
+        prefix: some/prefix/
+```
+
+See [docs/gcsfuse-mounter-plan.md](docs/gcsfuse-mounter-plan.md) for the design.
 
 ## Troubleshooting
 
