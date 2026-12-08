@@ -178,11 +178,14 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 	}
-	if err := mounter.WaitForUnitStopped(volumeID, unpublishTimeout()); err != nil {
+	released, err := mounter.WaitForUnitStopped(volumeID, targetPath, unpublishTimeout())
+	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	mounter.RemoveTempDir(volumeID)
-	glog.V(4).Infof("s3: volume %s has been unmounted and flushed.", volumeID)
+	if released {
+		mounter.RemoveTempDir(volumeID)
+	}
+	glog.V(4).Infof("s3: volume %s has been unmounted from %s.", volumeID, targetPath)
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
 

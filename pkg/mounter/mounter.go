@@ -124,39 +124,84 @@ func SystemdUnmount(volumeID string) (bool, error) {
 	return true, nil
 }
 
-// WaitForUnitStopped waits until no mounter systemd unit for volumeID is active.
-// A mounter finishes writing dirty data after its FUSE mount is unmounted and then
-// exits, so an inactive unit means the flush is over.
-func WaitForUnitStopped(volumeID string, timeout time.Duration) error {
-	conn, err := systemd.New()
-	if err != nil {
-		return nil // not systemd mode: nothing to wait for
-	}
-	defer conn.Close()
-	deadline := time.Now().Add(timeout)
-	for _, unitName := range systemdUnitNames(volumeID) {
-		if err := waitForUnitStopped(conn, unitName, deadline, timeout); err != nil {
-			return err
-		}
-	}
-	return nil
+// unitConn is the part of the systemd D-Bus connection used to inspect mounter units.
+type unitConn interface {
+	GetUnitProperties(unit string) (map[string]interface{}, error)
+	GetUnitTypeProperties(unit, unitType string) (map[string]interface{}, error)
 }
 
-func waitForUnitStopped(conn *systemd.Conn, unitName string, deadline time.Time, timeout time.Duration) error {
+// unitPollInterval is how often a unit's state is polled while waiting for it to stop.
+var unitPollInterval = 500 * time.Millisecond
+
+// WaitForUnitStopped waits until no mounter systemd unit for volumeID that is
+// mounted at target is active. A mounter finishes writing dirty data after its
+// FUSE mount is unmounted and then exits, so an inactive unit means the flush is
+// over. That is the inline-volume case, where the unit mounts the target directly.
+//
+// In the PV flow the unit is mounted at the staging path and target is only a
+// bind mount of it: the unit keeps serving the staging path until
+// NodeUnstageVolume stops it, so it is not waited for here.
+//
+// released reports that, afterwards, no unit for volumeID is active anywhere,
+// so per-volume state such as the gcsfuse temp directory can be removed.
+func WaitForUnitStopped(volumeID, target string, timeout time.Duration) (released bool, err error) {
+	conn, err := systemd.New()
+	if err != nil {
+		return true, nil // not systemd mode: nothing to wait for
+	}
+	defer conn.Close()
+	return waitForUnitsAtTarget(conn, systemdUnitNames(volumeID), target, time.Now().Add(timeout), timeout)
+}
+
+func waitForUnitsAtTarget(conn unitConn, unitNames []string, target string, deadline time.Time, timeout time.Duration) (bool, error) {
+	released := true
+	for _, unitName := range unitNames {
+		props, err := conn.GetUnitProperties(unitName)
+		if err != nil || !unitActive(props) {
+			continue // unit gone (CollectMode=inactive-or-failed) or already stopped
+		}
+		if unitTarget := activeUnitTarget(conn, unitName); unitTarget != "" && unitTarget != target {
+			glog.Infof("unit %s serves %s, not %s: left for NodeUnstageVolume", unitName, unitTarget, target)
+			released = false
+			continue
+		}
+		if err := waitForUnitStopped(conn, unitName, deadline, timeout); err != nil {
+			return false, err
+		}
+	}
+	return released, nil
+}
+
+// activeUnitTarget returns the mount target of a unit's ExecStart (its last
+// argument), or "" when it can't be read; the caller then waits, as before.
+func activeUnitTarget(conn unitConn, unitName string) string {
+	props, err := conn.GetUnitTypeProperties(unitName, "Service")
+	if err != nil {
+		glog.Warningf("unable to read ExecStart of %s, waiting for it: %v", unitName, err)
+		return ""
+	}
+	return execStartTarget(props["ExecStart"])
+}
+
+func unitActive(props map[string]interface{}) bool {
+	state, _ := props["ActiveState"].(string)
+	return state != "" && state != "inactive" && state != "failed"
+}
+
+func waitForUnitStopped(conn unitConn, unitName string, deadline time.Time, timeout time.Duration) error {
 	for {
 		props, err := conn.GetUnitProperties(unitName)
 		if err != nil {
 			return nil // unit gone (CollectMode=inactive-or-failed)
 		}
-		state, _ := props["ActiveState"].(string)
-		if state == "" || state == "inactive" || state == "failed" {
-			glog.Infof("unit %s stopped (state %q)", unitName, state)
+		if !unitActive(props) {
+			glog.Infof("unit %s stopped (state %q)", unitName, props["ActiveState"])
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("timeout after %v waiting for %s to stop (state %q)", timeout, unitName, state)
+			return fmt.Errorf("timeout after %v waiting for %s to stop (state %q)", timeout, unitName, props["ActiveState"])
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(unitPollInterval)
 	}
 }
 

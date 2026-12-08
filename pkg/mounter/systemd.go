@@ -144,14 +144,7 @@ func (m *systemdMount) start(conn *systemd.Conn) error {
 		// Unit already exists
 		if s, ok := unitProps["ActiveState"].(string); ok && (s == "active" || s == "activating" || s == "reloading") {
 			// Unit is already active
-			curPath := ""
-			prevExec, ok := unitProps["ExecStart"].([][]interface{})
-			if ok && len(prevExec) > 0 && len(prevExec[0]) >= 2 {
-				execArgs, ok := prevExec[0][1].([]string)
-				if ok && len(execArgs) >= 2 {
-					curPath = execArgs[len(execArgs)-1]
-				}
-			}
+			curPath := execStartTarget(unitProps["ExecStart"])
 			if curPath != m.target {
 				// FIXME This may mean that the same bucket&path are used for multiple PVs. Support it somehow
 				return fmt.Errorf(
@@ -182,4 +175,18 @@ func (m *systemdMount) start(conn *systemd.Conn) error {
 		return fmt.Errorf("Error starting systemd unit %s on host: %v", m.unitName, err)
 	}
 	return waitForMount(m.target, 30*time.Second)
+}
+
+// execStartTarget returns the last argument of a unit's ExecStart property: the
+// mount target, for the mounter units started by systemdMount.start.
+func execStartTarget(execStart interface{}) string {
+	prevExec, ok := execStart.([][]interface{})
+	if !ok || len(prevExec) == 0 || len(prevExec[0]) < 2 {
+		return ""
+	}
+	execArgs, ok := prevExec[0][1].([]string)
+	if !ok || len(execArgs) < 2 {
+		return ""
+	}
+	return execArgs[len(execArgs)-1]
 }
