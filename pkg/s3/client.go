@@ -41,6 +41,8 @@ type FSMeta struct {
 	Mounter       string   `json:"Mounter"`
 	MountOptions  []string `json:"MountOptions"`
 	CapacityBytes int64    `json:"CapacityBytes"`
+	// ReadOnly asks for a read-only mount. It belongs to one publish request and is not stored.
+	ReadOnly bool `json:"-"`
 }
 
 func NewClient(cfg *Config) (*s3Client, error) {
@@ -77,9 +79,11 @@ func NewClient(cfg *Config) (*s3Client, error) {
 	return client, nil
 }
 
-func NewClientFromSecret(secret map[string]string) (*s3Client, error) {
+// ConfigFromSecret reads the driver configuration from a volume's secret. It
+// does not validate it: a mounter that needs no S3 credentials accepts an empty secret.
+func ConfigFromSecret(secret map[string]string) *Config {
 	insecure, _ := strconv.ParseBool(secret["insecure"])
-	return NewClient(&Config{
+	return &Config{
 		AccessKeyID:     secret["accessKeyID"],
 		SecretAccessKey: secret["secretAccessKey"],
 		Region:          secret["region"],
@@ -87,7 +91,11 @@ func NewClientFromSecret(secret map[string]string) (*s3Client, error) {
 		// Mounter is set in the volume preferences, not secrets
 		Mounter:  "",
 		Insecure: insecure,
-	})
+	}
+}
+
+func NewClientFromSecret(secret map[string]string) (*s3Client, error) {
+	return NewClient(ConfigFromSecret(secret))
 }
 
 func (client *s3Client) BucketExists(bucketName string) (bool, error) {

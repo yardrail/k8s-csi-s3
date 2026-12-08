@@ -28,6 +28,7 @@ const (
 	s3fsMounterType    = "s3fs"
 	geesefsMounterType = "geesefs"
 	rcloneMounterType  = "rclone"
+	gcsfuseMounterType = "gcsfuse"
 	TypeKey            = "mounter"
 	BucketKey          = "bucket"
 	OptionsKey         = "options"
@@ -50,10 +51,20 @@ func New(meta *s3.FSMeta, cfg *s3.Config) (Mounter, error) {
 	case rcloneMounterType:
 		return newRcloneMounter(meta, cfg)
 
+	case gcsfuseMounterType:
+		return newGcsfuseMounter(meta, cfg)
+
 	default:
 		// default to GeeseFS
 		return newGeeseFSMounter(meta, cfg)
 	}
+}
+
+// UsesS3Credentials reports whether the named mounter authenticates with the S3
+// endpoint and keys from the volume's secret. gcsfuse does not: it uses the
+// node's Google credentials, so its volumes need no secret.
+func UsesS3Credentials(mounterType string) bool {
+	return mounterType != gcsfuseMounterType
 }
 
 func fuseMount(path string, command string, args []string, envs []string) error {
@@ -78,6 +89,7 @@ func Unmount(path string) error {
 	return nil
 }
 
+// SystemdUnmount stops the systemd unit that runs the mounter for volumeID, if one is active.
 func SystemdUnmount(volumeID string) (bool, error) {
 	conn, err := systemd.New()
 	if err != nil {
@@ -85,43 +97,52 @@ func SystemdUnmount(volumeID string) (bool, error) {
 		return false, err
 	}
 	defer conn.Close()
-	unitName := "geesefs-" + systemd.PathBusEscape(volumeID) + ".service"
-	units, err := conn.ListUnitsByNames([]string{unitName})
-	glog.Errorf("Got %v", units)
+	unitNames := systemdUnitNames(volumeID)
+	units, err := conn.ListUnitsByNames(unitNames)
+	glog.Infof("Got %v", units)
 	if err != nil {
-		glog.Errorf("Failed to list systemd unit by name %v: %v", unitName, err)
+		glog.Errorf("Failed to list systemd units by name %v: %v", unitNames, err)
 		return false, err
 	}
-	if len(units) == 0 || units[0].ActiveState == "inactive" || units[0].ActiveState == "failed" {
-		return true, nil
+	for _, unit := range units {
+		if unit.ActiveState == "inactive" || unit.ActiveState == "failed" {
+			continue
+		}
+
+		resCh := make(chan string, 1)
+
+		_, err = conn.StopUnit(unit.Name, "replace", resCh)
+		if err != nil {
+			glog.Errorf("Failed to stop systemd unit (%s): %v", unit.Name, err)
+			return false, err
+		}
+
+		res := <-resCh // wait until is stopped
+		glog.Infof("Systemd unit is stopped with result (%s): %s", unit.Name, res)
 	}
-
-	resCh := make(chan string)
-	defer close(resCh)
-
-	_, err = conn.StopUnit(unitName, "replace", resCh)
-	if err != nil {
-		glog.Errorf("Failed to stop systemd unit (%s): %v", unitName, err)
-		return false, err
-	}
-
-	res := <-resCh // wait until is stopped
-	glog.Infof("Systemd unit is stopped with result (%s): %s", unitName, res)
 
 	return true, nil
 }
 
-// WaitForUnitStopped waits until the geesefs systemd unit for volumeID is no longer
-// active. GeeseFS flushes dirty data after its FUSE mount is unmounted and then exits,
-// so an inactive unit means the flush is over.
+// WaitForUnitStopped waits until no mounter systemd unit for volumeID is active.
+// A mounter finishes writing dirty data after its FUSE mount is unmounted and then
+// exits, so an inactive unit means the flush is over.
 func WaitForUnitStopped(volumeID string, timeout time.Duration) error {
 	conn, err := systemd.New()
 	if err != nil {
 		return nil // not systemd mode: nothing to wait for
 	}
 	defer conn.Close()
-	unitName := "geesefs-" + systemd.PathBusEscape(volumeID) + ".service"
 	deadline := time.Now().Add(timeout)
+	for _, unitName := range systemdUnitNames(volumeID) {
+		if err := waitForUnitStopped(conn, unitName, deadline, timeout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func waitForUnitStopped(conn *systemd.Conn, unitName string, deadline time.Time, timeout time.Duration) error {
 	for {
 		props, err := conn.GetUnitProperties(unitName)
 		if err != nil {
@@ -129,7 +150,7 @@ func WaitForUnitStopped(volumeID string, timeout time.Duration) error {
 		}
 		state, _ := props["ActiveState"].(string)
 		if state == "" || state == "inactive" || state == "failed" {
-			glog.Infof("geesefs unit %s stopped (state %q)", unitName, state)
+			glog.Infof("unit %s stopped (state %q)", unitName, state)
 			return nil
 		}
 		if time.Now().After(deadline) {

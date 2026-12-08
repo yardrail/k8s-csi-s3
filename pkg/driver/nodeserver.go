@@ -91,12 +91,13 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			return &csi.NodePublishVolumeResponse{}, nil
 		}
 		bucketName, prefix := bucketPrefixFromContext(req.VolumeContext, volumeID)
-		s3Client, err := s3.NewClientFromSecret(req.GetSecrets())
+		cfg, err := mounterConfig(req.VolumeContext, req.GetSecrets())
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize S3 client: %s", err)
+			return nil, err
 		}
 		meta := getMeta(bucketName, prefix, req.VolumeContext)
-		m, err := mounter.New(meta, s3Client.Config)
+		meta.ReadOnly = req.GetReadonly()
+		m, err := mounter.New(meta, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -114,12 +115,12 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	}
 	if notMnt {
 		bucketName, prefix := volumeIDToBucketPrefix(volumeID)
-		s3Client, err := s3.NewClientFromSecret(req.GetSecrets())
+		cfg, err := mounterConfig(req.VolumeContext, req.GetSecrets())
 		if err != nil {
-			return nil, fmt.Errorf("failed to initialize S3 client: %s", err)
+			return nil, err
 		}
 		meta := getMeta(bucketName, prefix, req.VolumeContext)
-		m, err := mounter.New(meta, s3Client.Config)
+		m, err := mounter.New(meta, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -180,6 +181,7 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 	if err := mounter.WaitForUnitStopped(volumeID, unpublishTimeout()); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	mounter.RemoveTempDir(volumeID)
 	glog.V(4).Infof("s3: volume %s has been unmounted and flushed.", volumeID)
 	return &csi.NodeUnpublishVolumeResponse{}, nil
 }
@@ -216,13 +218,13 @@ func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	if !notMnt {
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
-	client, err := s3.NewClientFromSecret(req.GetSecrets())
+	cfg, err := mounterConfig(req.VolumeContext, req.GetSecrets())
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize S3 client: %s", err)
+		return nil, err
 	}
 
 	meta := getMeta(bucketName, prefix, req.VolumeContext)
-	m, err := mounter.New(meta, client.Config)
+	m, err := mounter.New(meta, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -259,6 +261,9 @@ func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	if !exists {
 		err = mounter.FuseUnmount(stagingTargetPath)
 	}
+	if err == nil {
+		mounter.RemoveTempDir(volumeID)
+	}
 	glog.V(4).Infof("s3: volume %s has been unmounted from stage path %v.", volumeID, stagingTargetPath)
 
 	return &csi.NodeUnstageVolumeResponse{}, nil
@@ -293,6 +298,20 @@ func (ns *nodeServer) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoReque
 
 func (ns *nodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "NodeGetVolumeStats is not implemented")
+}
+
+// mounterConfig returns the configuration the volume's mounter needs. The S3
+// mounters require the secret to describe a usable S3 endpoint. A mounter with
+// its own credentials (gcsfuse) does not, and its volumes may have no secret.
+func mounterConfig(volumeContext, secrets map[string]string) (*s3.Config, error) {
+	if !mounter.UsesS3Credentials(volumeContext[mounter.TypeKey]) {
+		return s3.ConfigFromSecret(secrets), nil
+	}
+	s3Client, err := s3.NewClientFromSecret(secrets)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize S3 client: %s", err)
+	}
+	return s3Client.Config, nil
 }
 
 func bucketPrefixFromContext(ctx map[string]string, volumeID string) (string, string) {
