@@ -50,7 +50,7 @@ func TestGcsfuseTempDirNameIsOnePathElement(t *testing.T) {
 
 func TestStopPropsDropInIgnoresUmountFailure(t *testing.T) {
 	got := stopPropsDropIn("/mnt/target")
-	want := "[Service]\nExecStopPost=-/bin/umount -f -l /mnt/target\nTimeoutStopSec=600\n"
+	want := "[Service]\nExecStopPost=-/bin/umount -f -l /mnt/target\nTimeoutStopSec=20\n"
 	if got != want {
 		t.Errorf("drop-in = %q, want %q", got, want)
 	}

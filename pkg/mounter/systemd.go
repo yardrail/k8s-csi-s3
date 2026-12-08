@@ -116,7 +116,7 @@ type systemdMount struct {
 // ignored ("-"): it fails when the mounter has already unmounted the target, and
 // that must not mark a cleanly stopped unit as failed.
 func stopPropsDropIn(target string) string {
-	return "[Service]\nExecStopPost=-/bin/umount -f -l " + target + "\nTimeoutStopSec=600\n"
+	return "[Service]\nExecStopPost=-/bin/umount -f -l " + target + "\nTimeoutStopSec=20\n"
 }
 
 // start runs the mounter under systemd, so that it survives a restart of the
