@@ -111,6 +111,34 @@ func SystemdUnmount(volumeID string) (bool, error) {
 	return true, nil
 }
 
+// WaitForUnitStopped waits until the geesefs systemd unit for volumeID is no longer
+// active. GeeseFS flushes dirty data after its FUSE mount is unmounted and then exits,
+// so an inactive unit means the flush is over.
+func WaitForUnitStopped(volumeID string, timeout time.Duration) error {
+	conn, err := systemd.New()
+	if err != nil {
+		return nil // not systemd mode: nothing to wait for
+	}
+	defer conn.Close()
+	unitName := "geesefs-" + systemd.PathBusEscape(volumeID) + ".service"
+	deadline := time.Now().Add(timeout)
+	for {
+		props, err := conn.GetUnitProperties(unitName)
+		if err != nil {
+			return nil // unit gone (CollectMode=inactive-or-failed)
+		}
+		state, _ := props["ActiveState"].(string)
+		if state == "" || state == "inactive" || state == "failed" {
+			glog.Infof("geesefs unit %s stopped (state %q)", unitName, state)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timeout after %v waiting for %s to stop (state %q)", timeout, unitName, state)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 func FuseUnmount(path string) error {
 	if err := mount.New("").Unmount(path); err != nil {
 		return err

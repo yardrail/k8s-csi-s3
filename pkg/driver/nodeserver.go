@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"time"
 
 	"github.com/golang/glog"
 	"github.com/yandex-cloud/k8s-csi-s3/pkg/mounter"
@@ -167,12 +168,27 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 		return nil, status.Error(codes.InvalidArgument, "Target path missing in request")
 	}
 
-	if err := mounter.FuseUnmount(targetPath); err != nil {
+	notMnt, err := mount.New("").IsLikelyNotMountPoint(targetPath)
+	if err != nil && !os.IsNotExist(err) {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	glog.V(4).Infof("s3: volume %s has been unmounted.", volumeID)
-
+	if err == nil && !notMnt {
+		if err := mount.New("").Unmount(targetPath); err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	if err := mounter.WaitForUnitStopped(volumeID, unpublishTimeout()); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	glog.V(4).Infof("s3: volume %s has been unmounted and flushed.", volumeID)
 	return &csi.NodeUnpublishVolumeResponse{}, nil
+}
+
+func unpublishTimeout() time.Duration {
+	if d, err := time.ParseDuration(os.Getenv("UNPUBLISH_TIMEOUT")); err == nil && d > 0 {
+		return d
+	}
+	return 10 * time.Minute
 }
 
 func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
