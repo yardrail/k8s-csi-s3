@@ -2,6 +2,8 @@ package mounter
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -47,6 +49,7 @@ func TestWaitForUnitsAtTarget(t *testing.T) {
 		name         string
 		conn         *fakeUnits
 		timeout      time.Duration
+		at           string // path waited on; target when empty
 		wantReleased bool
 		wantErr      bool
 		minCalls     int // GetUnitProperties calls on the unit: >2 means it was waited for
@@ -63,6 +66,20 @@ func TestWaitForUnitsAtTarget(t *testing.T) {
 			conn:         &fakeUnits{states: map[string][]string{unit: {"active"}}, targets: map[string]string{unit: staging}},
 			timeout:      time.Minute,
 			wantReleased: false, minCalls: 1, maxCalls: 1,
+		},
+		{
+			name:         "unstage: waits for the unit at the staging path to stop",
+			conn:         &fakeUnits{states: map[string][]string{unit: {"active", "deactivating", "inactive"}}, targets: map[string]string{unit: staging}},
+			timeout:      time.Minute,
+			at:           staging,
+			wantReleased: true, minCalls: 3, maxCalls: 3,
+		},
+		{
+			name:    "unstage: unit at the staging path never stops: timeout error",
+			conn:    &fakeUnits{states: map[string][]string{unit: {"active"}}, targets: map[string]string{unit: staging}},
+			timeout: 0,
+			at:      staging,
+			wantErr: true, minCalls: 2, maxCalls: 2,
 		},
 		{
 			name:         "no unit: released",
@@ -91,7 +108,11 @@ func TestWaitForUnitsAtTarget(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			released, err := waitForUnitsAtTarget(tt.conn, []string{"geesefs-vol.service", unit}, target, time.Now().Add(tt.timeout), tt.timeout)
+			at := tt.at
+			if at == "" {
+				at = target
+			}
+			released, err := waitForUnitsAtTarget(tt.conn, []string{"geesefs-vol.service", unit}, at, time.Now().Add(tt.timeout), tt.timeout)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -114,5 +135,37 @@ func TestExecStartTarget(t *testing.T) {
 		if got := execStartTarget(bad); got != "" {
 			t.Errorf("execStartTarget(%v) = %q, want empty", bad, got)
 		}
+	}
+}
+
+func TestReleaseVolumeRemovesDropIns(t *testing.T) {
+	old := systemdRuntimeUnitDir
+	systemdRuntimeUnitDir = t.TempDir()
+	defer func() { systemdRuntimeUnitDir = old }()
+
+	const volumeID = "yardrail-workflows/run-1"
+	other := unitDropInDir(systemdUnitName("geesefs", "yardrail-workflows/run-2"))
+	dirs := []string{other}
+	for _, unitName := range systemdUnitNames(volumeID) {
+		dirs = append(dirs, unitDropInDir(unitName))
+	}
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "50-StopProps.conf"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ReleaseVolume(volumeID)
+
+	for _, dir := range dirs[1:] {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("%s still exists (err %v)", dir, err)
+		}
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("another volume's drop-in %s was removed: %v", other, err)
 	}
 }

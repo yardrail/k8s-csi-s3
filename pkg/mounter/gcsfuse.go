@@ -180,7 +180,7 @@ func (gcsfuse *gcsfuseMounter) Mount(target, volumeID string) error {
 	if err = unit.start(conn); err != nil {
 		// Leave the directory if a unit still holds it: unpublish removes it later.
 		if released, waitErr := WaitForUnitStopped(volumeID, target, 0); waitErr == nil && released {
-			RemoveTempDir(volumeID)
+			ReleaseVolume(volumeID)
 		}
 		return err
 	}

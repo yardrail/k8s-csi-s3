@@ -10,6 +10,7 @@ import (
 
 	systemd "github.com/coreos/go-systemd/v22/dbus"
 	dbus "github.com/godbus/dbus/v5"
+	"github.com/golang/glog"
 )
 
 const (
@@ -111,6 +112,26 @@ type systemdMount struct {
 	target string
 }
 
+// systemdRuntimeUnitDir is where the drop-ins of the mounter units are written.
+var systemdRuntimeUnitDir = "/run/systemd/system"
+
+func unitDropInDir(unitName string) string {
+	return filepath.Join(systemdRuntimeUnitDir, unitName+".d")
+}
+
+// ReleaseVolume removes the per-volume state left on the host once no mounter
+// unit for volumeID is active: the units' drop-in directories and the gcsfuse
+// temp directory.
+func ReleaseVolume(volumeID string) {
+	for _, unitName := range systemdUnitNames(volumeID) {
+		dir := unitDropInDir(unitName)
+		if err := os.RemoveAll(dir); err != nil {
+			glog.Warningf("Failed to remove %s: %v", dir, err)
+		}
+	}
+	RemoveTempDir(volumeID)
+}
+
 // stopPropsDropIn is the unit drop-in applied when the unit stops. The umount is
 // forced and lazy to clean up a possibly dead mountpoint. Its exit status is
 // ignored ("-"): it fails when the mounter has already unmounted the target, and
@@ -161,7 +182,7 @@ func (m *systemdMount) start(conn *systemd.Conn) error {
 			conn.ResetFailedUnit(m.unitName)
 		}
 	}
-	unitPath := "/run/systemd/system/" + m.unitName + ".d"
+	unitPath := unitDropInDir(m.unitName)
 	err = os.MkdirAll(unitPath, 0755)
 	if err != nil {
 		return fmt.Errorf("Error creating directory %s: %v", unitPath, err)
