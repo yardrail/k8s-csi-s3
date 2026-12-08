@@ -15,7 +15,7 @@
 
 REGISTRY_NAME=ghcr.io/yardrail
 IMAGE_NAME=csi-s3-driver
-VERSION ?= 0.43.7-gcsfuse
+VERSION ?= 0.43.7-gcsfuse.1
 IMAGE_TAG=$(REGISTRY_NAME)/$(IMAGE_NAME):$(VERSION)
 TEST_IMAGE_TAG=$(IMAGE_NAME):test
 
