@@ -1,15 +1,16 @@
-FROM golang:1.25.9-alpine as gobuild
+FROM --platform=$BUILDPLATFORM golang:1.25.9-alpine AS gobuild
+ARG TARGETOS TARGETARCH
 
 WORKDIR /build
 ADD go.mod go.sum /build/
 RUN go mod download -x
 ADD cmd /build/cmd
 ADD pkg /build/pkg
-RUN CGO_ENABLED=0 GOOS=linux go build -a -ldflags '-extldflags "-static"' -o ./s3driver ./cmd/s3driver
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -ldflags '-extldflags "-static"' -o ./s3driver ./cmd/s3driver
 
 # gcsfuse publishes only packages. Its binary is statically linked, so the one
 # from the .deb runs on alpine and, copied to the plugin directory, on the host.
-FROM alpine:latest as gcsfuse
+FROM alpine:latest AS gcsfuse
 RUN apk add --no-cache binutils
 ARG TARGETARCH
 ARG GCSFUSE_VERSION=3.11.7
