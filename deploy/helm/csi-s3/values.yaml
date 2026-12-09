@@ -42,6 +42,18 @@ secret:
   # Region
   region: ""
 
+# Prometheus metrics of the node plugin (the csi-s3 container of the csi-s3
+# DaemonSet): node operation durations, unit wait times and in-flight operations,
+# served at /metrics. Off by default.
+metrics:
+  # Serve metrics on metrics.port (sets --metrics-address and a containerPort).
+  enabled: false
+  # Port to serve metrics on, on all of the pod's interfaces.
+  port: 9810
+  # Add prometheus.io/scrape, prometheus.io/port and prometheus.io/path
+  # annotations to the node plugin pods, for annotation-based scrapers.
+  podAnnotations: false
+
 tolerations:
   all: false
   node: []

@@ -35,6 +35,12 @@ spec:
     metadata:
       labels:
         app: csi-s3
+      {{- if and .Values.metrics.enabled .Values.metrics.podAnnotations }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: /metrics
+      {{- end }}
     spec:
       tolerations:
         {{- if .Values.tolerations.all }}
@@ -83,6 +89,15 @@ spec:
             - "--endpoint=$(CSI_ENDPOINT)"
             - "--nodeid=$(NODE_ID)"
             - "--v=4"
+            {{- if .Values.metrics.enabled }}
+            - "--metrics-address=:{{ .Values.metrics.port }}"
+            {{- end }}
+          {{- if .Values.metrics.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+          {{- end }}
           env:
             - name: CSI_ENDPOINT
               value: unix:///csi/csi.sock
