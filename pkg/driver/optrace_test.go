@@ -10,6 +10,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/expfmt"
 	"k8s.io/mount-utils"
 
 	"github.com/yandex-cloud/k8s-csi-s3/pkg/metrics"
@@ -209,5 +210,82 @@ func TestVolumeMounterType(t *testing.T) {
 		if got := volumeMounterType(map[string]string{mounter.TypeKey: in}); got != want {
 			t.Errorf("volumeMounterType(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestOpTraceWaitForUnit(t *testing.T) {
+	tests := []struct {
+		name       string
+		res        mounter.UnitWait
+		err        error
+		wantFields []string
+		noFields   []string
+		wantBy     string // detected counter label; "" for none
+		wantPhases map[string]float64
+	}{
+		{
+			name: "signalled stop",
+			res: mounter.UnitWait{Outcome: mounter.UnitWaitStopped, Mounter: "gcsfuse", Released: true,
+				DetectedBy: mounter.DetectedSignal, DBusCalls: 2, DBusMaxCall: 4 * time.Millisecond,
+				Phases: &mounter.UnitStopPhases{MounterExit: 1500 * time.Millisecond, StopPost: 20 * time.Millisecond, Detect: 3 * time.Millisecond}},
+			wantFields: []string{"unit_wait=stopped", "released=true", "detected_by=signal", "dbus_calls=2", "dbus_max=0.004s",
+				"mounter_exit=1.500s", "stop_post=0.020s", "detect_lag=0.003s"},
+			wantBy:     "signal",
+			wantPhases: map[string]float64{metrics.PhaseMounterExit: 1.5, metrics.PhaseStopPost: 0.02, metrics.PhaseDetect: 0.003},
+		},
+		{
+			name:       "gone",
+			res:        mounter.UnitWait{Outcome: mounter.UnitWaitGone, Released: true, DetectedBy: mounter.DetectedInitial, DBusCalls: 1},
+			wantFields: []string{"unit_wait=gone", "detected_by=initial", "dbus_calls=1"},
+			noFields:   []string{"mounter_exit=", "stop_post=", "detect_lag="},
+			wantBy:     "initial",
+		},
+		{
+			name:       "timeout",
+			res:        mounter.UnitWait{Outcome: mounter.UnitWaitTimeout, Mounter: "gcsfuse", DBusCalls: 30},
+			err:        errors.New("timeout after 10m0s waiting for gcsfuse-vol.service to stop"),
+			wantFields: []string{"unit_wait=timeout", "released=false", "dbus_calls=30"},
+			noFields:   []string{"detected_by=", "mounter_exit="},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			old := waitForUnitStopped
+			t.Cleanup(func() { waitForUnitStopped = old })
+			waitForUnitStopped = func(string, string, time.Duration) (mounter.UnitWait, error) { return tt.res, tt.err }
+			reg := prometheus.NewRegistry()
+			clock := &fakeClock{t: time.Unix(0, 0), step: time.Second}
+			tr := newOpTrace(metrics.New(reg), clock.now, "NodeUnpublishVolume", metrics.OpUnpublish, "vol", "/t")
+
+			if _, err := tr.waitForUnit("vol", "/t", time.Minute); err != tt.err {
+				t.Fatalf("err = %v", err)
+			}
+			fields := strings.Join(tr.fields, " ")
+			for _, f := range tt.wantFields {
+				if !strings.Contains(" "+fields+" ", " "+f+" ") {
+					t.Errorf("no %s in %q", f, fields)
+				}
+			}
+			for _, f := range tt.noFields {
+				if strings.Contains(fields, f) {
+					t.Errorf("%s in %q", f, fields)
+				}
+			}
+			if n := testutil.CollectAndCount(reg, "csi_s3_unit_wait_detected_total"); tt.wantBy == "" && n != 0 || tt.wantBy != "" && n != 1 {
+				t.Errorf("detected series = %d", n)
+			}
+			if tt.wantBy != "" {
+				out, err := testutil.CollectAndFormat(reg, expfmt.TypeTextPlain, "csi_s3_unit_wait_detected_total")
+				if err != nil || !strings.Contains(string(out), `csi_s3_unit_wait_detected_total{by="`+tt.wantBy+`"} 1`) {
+					t.Errorf("detected counter:\n%s (%v)", out, err)
+				}
+			}
+			if n := testutil.CollectAndCount(reg, "csi_s3_unit_stop_phase_seconds"); n != len(tt.wantPhases) {
+				t.Errorf("phase series = %d, want %d", n, len(tt.wantPhases))
+			}
+			for phase, sum := range tt.wantPhases {
+				assertHistogram(t, reg, "csi_s3_unit_stop_phase_seconds", map[string]string{"mounter": "gcsfuse", "phase": phase}, 1, sum)
+			}
+		})
 	}
 }

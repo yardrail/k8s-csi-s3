@@ -45,3 +45,38 @@ csi_s3_node_operations_in_flight{operation="unpublish"} 0
 		}
 	}
 }
+
+func TestSystemdMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := New(reg)
+	if got := testutil.ToFloat64(m.systemdRedials); got != 0 {
+		t.Errorf("reconnects = %v, want 0", got)
+	}
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP csi_s3_systemd_reconnects_total Connections to systemd made again after systemd closed the previous one.
+# TYPE csi_s3_systemd_reconnects_total counter
+csi_s3_systemd_reconnects_total 0
+`), "csi_s3_systemd_reconnects_total"); err != nil {
+		t.Errorf("reconnects not exported at 0: %v", err)
+	}
+
+	m.ObserveUnitStopPhase("gcsfuse", PhaseDetect, 3*time.Millisecond)
+	m.ObserveSystemdCall("list_units", 2*time.Millisecond)
+	m.IncUnitWaitDetected("signal")
+	m.IncSystemdReconnect()
+
+	for name, series := range map[string]string{
+		"csi_s3_unit_stop_phase_seconds":       `csi_s3_unit_stop_phase_seconds_count{mounter="gcsfuse",phase="detect"} 1`,
+		"csi_s3_systemd_call_duration_seconds": `csi_s3_systemd_call_duration_seconds_count{call="list_units"} 1`,
+		"csi_s3_unit_wait_detected_total":      `csi_s3_unit_wait_detected_total{by="signal"} 1`,
+		"csi_s3_systemd_reconnects_total":      `csi_s3_systemd_reconnects_total 1`,
+	} {
+		out, err := testutil.CollectAndFormat(reg, expfmt.TypeTextPlain, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(out), series) {
+			t.Errorf("%s: no %s in\n%s", name, series, out)
+		}
+	}
+}
