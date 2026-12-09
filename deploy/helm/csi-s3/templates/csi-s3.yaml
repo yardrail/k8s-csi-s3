@@ -92,6 +92,9 @@ spec:
             {{- if .Values.metrics.enabled }}
             - "--metrics-address=:{{ .Values.metrics.port }}"
             {{- end }}
+            {{- if eq (toString .Values.unitWait.signals) "false" }}
+            - "--unit-wait-signals=false"
+            {{- end }}
           {{- if .Values.metrics.enabled }}
           ports:
             - name: metrics

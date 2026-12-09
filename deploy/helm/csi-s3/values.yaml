@@ -43,8 +43,8 @@ secret:
   region: ""
 
 # Prometheus metrics of the node plugin (the csi-s3 container of the csi-s3
-# DaemonSet): node operation durations, unit wait times and in-flight operations,
-# served at /metrics. Off by default.
+# DaemonSet): node operation durations, unit wait times and phases, in-flight
+# operations and calls to systemd, served at /metrics. Off by default.
 metrics:
   # Serve metrics on metrics.port (sets --metrics-address and a containerPort).
   enabled: false
@@ -53,6 +53,13 @@ metrics:
   # Add prometheus.io/scrape, prometheus.io/port and prometheus.io/path
   # annotations to the node plugin pods, for annotation-based scrapers.
   podAnnotations: false
+
+unitWait:
+  # How the node plugin learns that a mounter unit stopped on unpublish: from
+  # systemd's signals (true, the default and recommended), or by listing the
+  # units every 500 ms (false, a fallback if signal handling misbehaves on your
+  # nodes). Sets --unit-wait-signals. See "Unit wait mode" in the README.
+  signals: true
 
 tolerations:
   all: false
