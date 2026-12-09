@@ -36,12 +36,7 @@ const (
 
 // New returns a new mounter depending on the mounterType parameter
 func New(meta *s3.FSMeta, cfg *s3.Config) (Mounter, error) {
-	mounter := meta.Mounter
-	// Fall back to mounterType in cfg
-	if len(meta.Mounter) == 0 {
-		mounter = cfg.Mounter
-	}
-	switch mounter {
+	switch Type(meta, cfg) {
 	case geesefsMounterType:
 		return newGeeseFSMounter(meta, cfg)
 
@@ -57,6 +52,22 @@ func New(meta *s3.FSMeta, cfg *s3.Config) (Mounter, error) {
 	default:
 		// default to GeeseFS
 		return newGeeseFSMounter(meta, cfg)
+	}
+}
+
+// Type returns the mounter type New picks for a volume: meta's mounter, else
+// cfg's, else geesefs. Unknown names are reported as geesefs, as New uses it.
+func Type(meta *s3.FSMeta, cfg *s3.Config) string {
+	mounter := meta.Mounter
+	// Fall back to mounterType in cfg
+	if len(mounter) == 0 && cfg != nil {
+		mounter = cfg.Mounter
+	}
+	switch mounter {
+	case s3fsMounterType, rcloneMounterType, gcsfuseMounterType:
+		return mounter
+	default:
+		return geesefsMounterType
 	}
 }
 
@@ -98,6 +109,35 @@ type unitConn interface {
 // unitPollInterval is how often a unit's state is polled while waiting for it to stop.
 var unitPollInterval = 500 * time.Millisecond
 
+// UnitWaitOutcome classifies what WaitForUnitStopped found and did.
+type UnitWaitOutcome string
+
+const (
+	// UnitWaitNoSystemd: no systemd connection, so no mounter unit to wait for.
+	UnitWaitNoSystemd UnitWaitOutcome = "no_systemd"
+	// UnitWaitGone: no unit for the volume was active, e.g. the mounter had
+	// already exited (and been collected) before the wait began.
+	UnitWaitGone UnitWaitOutcome = "gone"
+	// UnitWaitStopped: a unit at the target was active and was waited for until it stopped.
+	UnitWaitStopped UnitWaitOutcome = "stopped"
+	// UnitWaitOtherTarget: the volume's unit serves another path (the PV
+	// staging path) and was left running for NodeUnstageVolume.
+	UnitWaitOtherTarget UnitWaitOutcome = "other_target"
+	// UnitWaitTimeout: a unit at the target was still active at the deadline.
+	UnitWaitTimeout UnitWaitOutcome = "timeout"
+)
+
+// UnitWait reports the result of WaitForUnitStopped.
+type UnitWait struct {
+	Outcome UnitWaitOutcome
+	// Mounter is the type of the mounter whose unit was found active
+	// ("geesefs", "gcsfuse"), or "" when none was.
+	Mounter string
+	// Released reports that, afterwards, no unit for the volume is active
+	// anywhere, so per-volume state can be removed with ReleaseVolume.
+	Released bool
+}
+
 // WaitForUnitStopped waits until no mounter systemd unit for volumeID that is
 // mounted at target is active. A mounter finishes writing dirty data after its
 // FUSE mount is unmounted and then exits, so an inactive unit means the flush is
@@ -110,34 +150,49 @@ var unitPollInterval = 500 * time.Millisecond
 // NodeUnstageVolume passes the staging path as target, so there it waits for
 // the PV's unit after unmounting the staging path.
 //
-// released reports that, afterwards, no unit for volumeID is active anywhere,
-// so per-volume state can be removed with ReleaseVolume.
-func WaitForUnitStopped(volumeID, target string, timeout time.Duration) (released bool, err error) {
+// On a timeout the error is non-nil and the result's Outcome is UnitWaitTimeout.
+func WaitForUnitStopped(volumeID, target string, timeout time.Duration) (UnitWait, error) {
 	conn, err := systemd.New()
 	if err != nil {
-		return true, nil // not systemd mode: nothing to wait for
+		return UnitWait{Outcome: UnitWaitNoSystemd, Released: true}, nil
 	}
 	defer conn.Close()
 	return waitForUnitsAtTarget(conn, systemdUnitNames(volumeID), target, time.Now().Add(timeout), timeout)
 }
 
-func waitForUnitsAtTarget(conn unitConn, unitNames []string, target string, deadline time.Time, timeout time.Duration) (bool, error) {
-	released := true
+func waitForUnitsAtTarget(conn unitConn, unitNames []string, target string, deadline time.Time, timeout time.Duration) (UnitWait, error) {
+	res := UnitWait{Outcome: UnitWaitGone, Released: true}
 	for _, unitName := range unitNames {
 		props, err := conn.GetUnitProperties(unitName)
 		if err != nil || !unitActive(props) {
 			continue // unit gone (CollectMode=inactive-or-failed) or already stopped
 		}
+		res.Mounter = unitMounterType(unitName)
 		if unitTarget := activeUnitTarget(conn, unitName); unitTarget != "" && unitTarget != target {
 			glog.Infof("Unit %s serves %s, not %s: left for NodeUnstageVolume", unitName, unitTarget, target)
-			released = false
+			res.Released = false
+			if res.Outcome == UnitWaitGone {
+				res.Outcome = UnitWaitOtherTarget
+			}
 			continue
 		}
 		if err := waitForUnitStopped(conn, unitName, deadline, timeout); err != nil {
-			return false, err
+			return UnitWait{Outcome: UnitWaitTimeout, Mounter: res.Mounter}, err
 		}
+		res.Outcome = UnitWaitStopped
 	}
-	return released, nil
+	return res, nil
+}
+
+// unitMounterType returns the mounter type a unit name belongs to, or "".
+func unitMounterType(unitName string) string {
+	switch {
+	case strings.HasPrefix(unitName, geesefsUnitPrefix):
+		return geesefsMounterType
+	case strings.HasPrefix(unitName, gcsfuseUnitPrefix):
+		return gcsfuseMounterType
+	}
+	return ""
 }
 
 // activeUnitTarget returns the mount target of a unit's ExecStart (its last

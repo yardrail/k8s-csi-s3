@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/golang/glog"
+	"github.com/yandex-cloud/k8s-csi-s3/pkg/metrics"
 	"github.com/yandex-cloud/k8s-csi-s3/pkg/mounter"
 	"github.com/yandex-cloud/k8s-csi-s3/pkg/s3"
 	mount "k8s.io/mount-utils"
@@ -38,6 +39,34 @@ import (
 type nodeServer struct {
 	csi.UnimplementedNodeServer
 	driver *driver
+
+	// metrics and now default to metrics.Default and time.Now; tests set them.
+	metrics *metrics.Metrics
+	now     func() time.Time
+}
+
+// Seams for tests: the host mount table and systemd.
+var (
+	newMountInterface  = func() mount.Interface { return mount.New("") }
+	waitForUnitStopped = mounter.WaitForUnitStopped
+	releaseVolume      = mounter.ReleaseVolume
+)
+
+// volumeMounterType returns the type of mounter a volume with this context
+// uses. The secret never names one (s3.ConfigFromSecret), so the context decides.
+func volumeMounterType(volumeContext map[string]string) string {
+	return mounter.Type(&s3.FSMeta{Mounter: volumeContext[mounter.TypeKey]}, nil)
+}
+
+func (ns *nodeServer) trace(method, op, volumeID, target string) *opTrace {
+	m, now := ns.metrics, ns.now
+	if m == nil {
+		m = metrics.Default
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return newOpTrace(m, now, method, op, volumeID, target)
 }
 
 func getMeta(bucketName, prefix string, context map[string]string) *s3.FSMeta {
@@ -65,10 +94,13 @@ func getMeta(bucketName, prefix string, context map[string]string) *s3.FSMeta {
 	}
 }
 
-func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (_ *csi.NodePublishVolumeResponse, err error) {
 	volumeID := req.GetVolumeId()
 	targetPath := req.GetTargetPath()
 	stagingTargetPath := req.GetStagingTargetPath()
+	t := ns.trace("NodePublishVolume", metrics.OpPublish, volumeID, targetPath)
+	t.mounter = volumeMounterType(req.GetVolumeContext())
+	defer func() { t.finish(err) }()
 
 	// Check arguments
 	if req.GetVolumeCapability() == nil {
@@ -83,11 +115,13 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 
 	// CSI inline ephemeral volume: no staging path, mount directly to target.
 	if len(stagingTargetPath) == 0 {
-		notMnt, err := checkMount(targetPath)
-		if err != nil {
+		t.set("ephemeral", true)
+		var notMnt bool
+		if err := t.step("check_mount", func() (err error) { notMnt, err = checkMount(targetPath); return err }); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 		if !notMnt {
+			t.set("already_mounted", true)
 			return &csi.NodePublishVolumeResponse{}, nil
 		}
 		bucketName, prefix := bucketPrefixFromContext(req.VolumeContext, volumeID)
@@ -102,15 +136,15 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			return nil, err
 		}
 		glog.V(3).Infof("Ephemeral volume %v: mounting %v/%v to %v", volumeID, bucketName, prefix, targetPath)
-		if err := m.Mount(targetPath, volumeID); err != nil {
+		if err := t.step("mount", func() error { return m.Mount(targetPath, volumeID) }); err != nil {
 			return nil, err
 		}
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
 
 	// PV/PVC flow: bind-mount from staging path.
-	notMnt, err := checkMount(stagingTargetPath)
-	if err != nil {
+	var notMnt bool
+	if err := t.step("check_staging", func() (err error) { notMnt, err = checkMount(stagingTargetPath); return err }); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if notMnt {
@@ -124,16 +158,16 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		if err != nil {
 			return nil, err
 		}
-		if err := m.Mount(stagingTargetPath, volumeID); err != nil {
+		if err := t.step("mount_staging", func() error { return m.Mount(stagingTargetPath, volumeID) }); err != nil {
 			return nil, err
 		}
 	}
 
-	notMnt, err = checkMount(targetPath)
-	if err != nil {
+	if err := t.step("check_mount", func() (err error) { notMnt, err = checkMount(targetPath); return err }); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if !notMnt {
+		t.set("already_mounted", true)
 		return &csi.NodePublishVolumeResponse{}, nil
 	}
 
@@ -147,8 +181,8 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	cmd := exec.Command("mount", "--bind", stagingTargetPath, targetPath)
 	cmd.Stderr = os.Stderr
 	glog.V(3).Infof("Binding volume %v from %v to %v", volumeID, stagingTargetPath, targetPath)
-	out, err := cmd.Output()
-	if err != nil {
+	var out []byte
+	if err := t.step("bind_mount", func() (err error) { out, err = cmd.Output(); return err }); err != nil {
 		return nil, fmt.Errorf("Error running mount --bind %v %v: %s", stagingTargetPath, targetPath, out)
 	}
 
@@ -157,9 +191,11 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
-func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
+func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (_ *csi.NodeUnpublishVolumeResponse, err error) {
 	volumeID := req.GetVolumeId()
 	targetPath := req.GetTargetPath()
+	t := ns.trace("NodeUnpublishVolume", metrics.OpUnpublish, volumeID, targetPath)
+	defer func() { t.finish(err) }()
 
 	// Check arguments
 	if len(volumeID) == 0 {
@@ -169,15 +205,15 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 		return nil, status.Error(codes.InvalidArgument, "Target path missing in request")
 	}
 
-	if err := unmountIfMounted(mount.New(""), targetPath); err != nil {
+	if err := t.step("unmount", func() error { return unmountIfMounted(newMountInterface(), targetPath) }); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	released, err := mounter.WaitForUnitStopped(volumeID, targetPath, unpublishTimeout())
+	res, err := t.waitForUnit(volumeID, targetPath, unpublishTimeout())
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if released {
-		mounter.ReleaseVolume(volumeID)
+	if res.Released {
+		releaseVolume(volumeID)
 	}
 	glog.V(4).Infof("s3: volume %s has been unmounted from %s.", volumeID, targetPath)
 	return &csi.NodeUnpublishVolumeResponse{}, nil
@@ -208,9 +244,12 @@ func unpublishTimeout() time.Duration {
 	return 10 * time.Minute
 }
 
-func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
+func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (_ *csi.NodeStageVolumeResponse, err error) {
 	volumeID := req.GetVolumeId()
 	stagingTargetPath := req.GetStagingTargetPath()
+	t := ns.trace("NodeStageVolume", metrics.OpStage, volumeID, stagingTargetPath)
+	t.mounter = volumeMounterType(req.GetVolumeContext())
+	defer func() { t.finish(err) }()
 	bucketName, prefix := volumeIDToBucketPrefix(volumeID)
 
 	// Check arguments
@@ -226,11 +265,12 @@ func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 		return nil, status.Error(codes.InvalidArgument, "NodeStageVolume Volume Capability must be provided")
 	}
 
-	notMnt, err := checkMount(stagingTargetPath)
-	if err != nil {
+	var notMnt bool
+	if err := t.step("check_mount", func() (err error) { notMnt, err = checkMount(stagingTargetPath); return err }); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if !notMnt {
+		t.set("already_mounted", true)
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
 	cfg, err := mounterConfig(req.VolumeContext, req.GetSecrets())
@@ -243,16 +283,18 @@ func (ns *nodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
 	if err != nil {
 		return nil, err
 	}
-	if err := m.Mount(stagingTargetPath, volumeID); err != nil {
+	if err := t.step("mount", func() error { return m.Mount(stagingTargetPath, volumeID) }); err != nil {
 		return nil, err
 	}
 
 	return &csi.NodeStageVolumeResponse{}, nil
 }
 
-func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
+func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (_ *csi.NodeUnstageVolumeResponse, err error) {
 	volumeID := req.GetVolumeId()
 	stagingTargetPath := req.GetStagingTargetPath()
+	t := ns.trace("NodeUnstageVolume", metrics.OpUnstage, volumeID, stagingTargetPath)
+	defer func() { t.finish(err) }()
 
 	// Check arguments
 	if len(volumeID) == 0 {
@@ -262,13 +304,13 @@ func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		return nil, status.Error(codes.InvalidArgument, "Target path missing in request")
 	}
 
-	proc, err := mounter.FindFuseMountProcess(stagingTargetPath)
-	if err != nil {
+	var proc *os.Process
+	if err := t.step("find_process", func() (err error) { proc, err = mounter.FindFuseMountProcess(stagingTargetPath); return err }); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	if proc != nil {
 		// The mounter runs inside this container (no systemd): unmount and wait for it.
-		if err := mounter.FuseUnmount(stagingTargetPath); err != nil {
+		if err := t.step("fuse_unmount", func() error { return mounter.FuseUnmount(stagingTargetPath) }); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 		mounter.ReleaseVolume(volumeID)
@@ -280,15 +322,15 @@ func (ns *nodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	// exits on its own. Stopping the unit makes the mounter unmount itself, which it
 	// can't do unprivileged under /var/lib/kubelet, and systemd kills it after
 	// TimeoutStopSec with the data still unflushed.
-	if err := unmountIfMounted(mount.New(""), stagingTargetPath); err != nil {
+	if err := t.step("unmount", func() error { return unmountIfMounted(newMountInterface(), stagingTargetPath) }); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	released, err := mounter.WaitForUnitStopped(volumeID, stagingTargetPath, unpublishTimeout())
+	res, err := t.waitForUnit(volumeID, stagingTargetPath, unpublishTimeout())
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	if released {
-		mounter.ReleaseVolume(volumeID)
+	if res.Released {
+		releaseVolume(volumeID)
 	}
 	glog.V(4).Infof("s3: volume %s has been unmounted from stage path %v.", volumeID, stagingTargetPath)
 

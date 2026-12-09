@@ -51,56 +51,66 @@ func TestWaitForUnitsAtTarget(t *testing.T) {
 		timeout      time.Duration
 		at           string // path waited on; target when empty
 		wantReleased bool
+		wantOutcome  UnitWaitOutcome
+		wantMounter  string
 		wantErr      bool
 		minCalls     int // GetUnitProperties calls on the unit: >2 means it was waited for
 		maxCalls     int
 	}{
 		{
-			name:         "inline: waits for the unit at the target to stop",
+			name:        "inline: waits for the unit at the target to stop",
+			wantOutcome: UnitWaitStopped, wantMounter: "gcsfuse",
 			conn:         &fakeUnits{states: map[string][]string{unit: {"active", "active", "deactivating", "inactive"}}, targets: map[string]string{unit: target}},
 			timeout:      time.Minute,
 			wantReleased: true, minCalls: 4, maxCalls: 4,
 		},
 		{
-			name:         "PV flow: unit serves the staging path, not waited for and not released",
+			name:        "PV flow: unit serves the staging path, not waited for and not released",
+			wantOutcome: UnitWaitOtherTarget, wantMounter: "gcsfuse",
 			conn:         &fakeUnits{states: map[string][]string{unit: {"active"}}, targets: map[string]string{unit: staging}},
 			timeout:      time.Minute,
 			wantReleased: false, minCalls: 1, maxCalls: 1,
 		},
 		{
-			name:         "unstage: waits for the unit at the staging path to stop",
+			name:        "unstage: waits for the unit at the staging path to stop",
+			wantOutcome: UnitWaitStopped, wantMounter: "gcsfuse",
 			conn:         &fakeUnits{states: map[string][]string{unit: {"active", "deactivating", "inactive"}}, targets: map[string]string{unit: staging}},
 			timeout:      time.Minute,
 			at:           staging,
 			wantReleased: true, minCalls: 3, maxCalls: 3,
 		},
 		{
-			name:    "unstage: unit at the staging path never stops: timeout error",
+			name:        "unstage: unit at the staging path never stops: timeout error",
+			wantOutcome: UnitWaitTimeout, wantMounter: "gcsfuse",
 			conn:    &fakeUnits{states: map[string][]string{unit: {"active"}}, targets: map[string]string{unit: staging}},
 			timeout: 0,
 			at:      staging,
 			wantErr: true, minCalls: 2, maxCalls: 2,
 		},
 		{
-			name:         "no unit: released",
+			name:        "no unit: released",
+			wantOutcome: UnitWaitGone, wantMounter: "",
 			conn:         &fakeUnits{states: map[string][]string{}},
 			timeout:      time.Minute,
 			wantReleased: true,
 		},
 		{
-			name:         "already stopped: released",
+			name:        "already stopped: released",
+			wantOutcome: UnitWaitGone, wantMounter: "",
 			conn:         &fakeUnits{states: map[string][]string{unit: {"failed"}}, targets: map[string]string{unit: target}},
 			timeout:      time.Minute,
 			wantReleased: true, minCalls: 1, maxCalls: 1,
 		},
 		{
-			name:         "unreadable ExecStart: waits, as before",
+			name:        "unreadable ExecStart: waits, as before",
+			wantOutcome: UnitWaitStopped, wantMounter: "gcsfuse",
 			conn:         &fakeUnits{states: map[string][]string{unit: {"active", "inactive"}}, typeErr: errors.New("dbus")},
 			timeout:      time.Minute,
 			wantReleased: true, minCalls: 2, maxCalls: 2,
 		},
 		{
-			name:    "unit at the target never stops: timeout error",
+			name:        "unit at the target never stops: timeout error",
+			wantOutcome: UnitWaitTimeout, wantMounter: "gcsfuse",
 			conn:    &fakeUnits{states: map[string][]string{unit: {"active"}}, targets: map[string]string{unit: target}},
 			timeout: 0,
 			wantErr: true, minCalls: 2, maxCalls: 2,
@@ -112,12 +122,15 @@ func TestWaitForUnitsAtTarget(t *testing.T) {
 			if at == "" {
 				at = target
 			}
-			released, err := waitForUnitsAtTarget(tt.conn, []string{"geesefs-vol.service", unit}, at, time.Now().Add(tt.timeout), tt.timeout)
+			res, err := waitForUnitsAtTarget(tt.conn, []string{"geesefs-vol.service", unit}, at, time.Now().Add(tt.timeout), tt.timeout)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
-			if !tt.wantErr && released != tt.wantReleased {
-				t.Errorf("released = %v, want %v", released, tt.wantReleased)
+			if !tt.wantErr && res.Released != tt.wantReleased {
+				t.Errorf("released = %v, want %v", res.Released, tt.wantReleased)
+			}
+			if res.Outcome != tt.wantOutcome || res.Mounter != tt.wantMounter {
+				t.Errorf("outcome, mounter = %q, %q, want %q, %q", res.Outcome, res.Mounter, tt.wantOutcome, tt.wantMounter)
 			}
 			if calls := tt.conn.stateCalls[unit]; calls < tt.minCalls || (tt.maxCalls > 0 && calls > tt.maxCalls) {
 				t.Errorf("GetUnitProperties(%s) called %d times, want %d..%d", unit, calls, tt.minCalls, tt.maxCalls)
@@ -167,5 +180,17 @@ func TestReleaseVolumeRemovesDropIns(t *testing.T) {
 	}
 	if _, err := os.Stat(other); err != nil {
 		t.Errorf("another volume's drop-in %s was removed: %v", other, err)
+	}
+}
+
+func TestUnitMounterType(t *testing.T) {
+	for unit, want := range map[string]string{
+		systemdUnitName(geesefsUnitPrefix, "v"): "geesefs",
+		systemdUnitName(gcsfuseUnitPrefix, "v"): "gcsfuse",
+		"other.service":                         "",
+	} {
+		if got := unitMounterType(unit); got != want {
+			t.Errorf("unitMounterType(%q) = %q, want %q", unit, got, want)
+		}
 	}
 }
