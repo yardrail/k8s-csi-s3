@@ -25,6 +25,7 @@ import (
 
 	"github.com/yandex-cloud/k8s-csi-s3/pkg/driver"
 	"github.com/yandex-cloud/k8s-csi-s3/pkg/metrics"
+	"github.com/yandex-cloud/k8s-csi-s3/pkg/mounter"
 )
 
 func init() {
@@ -37,10 +38,13 @@ var (
 	// metricsAddress is off by default: an empty address serves no metrics.
 	metricsAddress = flag.String("metrics-address", os.Getenv("METRICS_ADDRESS"),
 		"address (e.g. :9810) to serve Prometheus metrics on at /metrics; empty disables (env METRICS_ADDRESS)")
+	unitWaitSignals = flag.Bool("unit-wait-signals", true,
+		"learn that a mounter unit stopped from systemd signals (default, recommended); false is a fallback that lists the units every 500 ms")
 )
 
 func main() {
 	flag.Parse()
+	mounter.SetUnitWaitSignals(*unitWaitSignals)
 
 	if *metricsAddress != "" {
 		go func() {
