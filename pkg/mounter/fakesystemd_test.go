@@ -108,6 +108,12 @@ func (c *fakeConn) Call(ctx context.Context, path dbus.ObjectPath, method string
 			}
 		}
 		call.Body = []interface{}{dbus.MakeVariant(cmds)}
+	case member == "StopUnit":
+		call.Body = []interface{}{dbus.ObjectPath("/org/freedesktop/systemd1/job/1")}
+	case member == "ResetFailedUnit":
+	case member == "StartTransientUnit":
+		f.units[args[0].(string)] = &fakeUnit{state: "active"}
+		call.Body = []interface{}{dbus.ObjectPath("/org/freedesktop/systemd1/job/2")}
 	}
 	hook := f.afterCall
 	f.mu.Unlock()

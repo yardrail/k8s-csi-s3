@@ -1,6 +1,9 @@
 package mounter
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,12 +154,16 @@ func (gcsfuse *gcsfuseMounter) Mount(target, volumeID string) error {
 		return gcsfuse.mountDirect(target, append(options, hostPathOptions...))
 	}
 	// Try to start gcsfuse using systemd so it doesn't get killed when the container exits
-	conn, err := systemd.New()
-	if err != nil {
+	ctx := context.Background()
+	err := systemdAvailable(ctx, systemdBus)
+	if errors.Is(err, errNoSystemd) {
 		glog.Errorf("Failed to connect to systemd dbus service: %v, starting gcsfuse directly", err)
 		return gcsfuse.mountDirect(target, options)
 	}
-	defer conn.Close()
+	if err != nil {
+		// systemd is there but did not answer: don't start a mounter that dies with this container.
+		return fmt.Errorf("Failed to connect to systemd dbus service: %v", err)
+	}
 	if err = copyBinary("/usr/bin/"+gcsfuseCmd, containerPluginDir+"/"+gcsfuseCmd); err != nil {
 		return err
 	}
@@ -177,7 +184,7 @@ func (gcsfuse *gcsfuseMounter) Mount(target, volumeID string) error {
 		args:     args,
 		target:   target,
 	}
-	if err = unit.start(conn); err != nil {
+	if err = unit.start(ctx, systemdBus); err != nil {
 		// Leave the directory if a unit still holds it: unpublish removes it later.
 		if res, waitErr := WaitForUnitStopped(volumeID, target, 0); waitErr == nil && res.Released {
 			ReleaseVolume(volumeID)

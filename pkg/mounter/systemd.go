@@ -1,6 +1,7 @@
 package mounter
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -112,6 +113,9 @@ type systemdMount struct {
 	target string
 }
 
+// mountWait waits for the mounter's FUSE mount to appear; replaced in tests.
+var mountWait = waitForMount
+
 // systemdRuntimeUnitDir is where the drop-ins of the mounter units are written.
 var systemdRuntimeUnitDir = "/run/systemd/system"
 
@@ -140,16 +144,26 @@ func stopPropsDropIn(target string) string {
 	return "[Service]\nExecStopPost=-/bin/umount -f -l " + target + "\nTimeoutStopSec=20\n"
 }
 
+// systemdAvailable connects the shared systemd connection. It returns
+// errNoSystemd when there is no systemd to connect to.
+func systemdAvailable(ctx context.Context, bus *unitBus) error {
+	_, _, err := bus.connect(ctx)
+	return err
+}
+
 // start runs the mounter under systemd, so that it survives a restart of the
 // plugin container, and waits for the mount to appear.
-func (m *systemdMount) start(conn *systemd.Conn) error {
+func (m *systemdMount) start(ctx context.Context, bus *unitBus) error {
+	release := bus.hold()
+	defer release()
+
 	newProps := []systemd.Property{
-		systemd.Property{
+		{
 			Name:  "Description",
 			Value: dbus.MakeVariant(m.label + " mount for Kubernetes volume " + m.volumeID),
 		},
 		systemd.PropExecStart(m.args, false),
-		systemd.Property{
+		{
 			Name:  "CollectMode",
 			Value: dbus.MakeVariant("inactive-or-failed"),
 		},
@@ -160,27 +174,13 @@ func (m *systemdMount) start(conn *systemd.Conn) error {
 			Value: dbus.MakeVariant(m.env),
 		})
 	}
-	unitProps, err := conn.GetAllProperties(m.unitName)
-	if err == nil {
-		// Unit already exists
-		if s, ok := unitProps["ActiveState"].(string); ok && (s == "active" || s == "activating" || s == "reloading") {
-			// Unit is already active
-			curPath := execStartTarget(unitProps["ExecStart"])
-			if curPath != m.target {
-				// FIXME This may mean that the same bucket&path are used for multiple PVs. Support it somehow
-				return fmt.Errorf(
-					"%v for volume %v is already mounted on host, but"+
-						" in a different directory. We want %v, but it's in %v",
-					m.label, m.volumeID, m.target, curPath,
-				)
-			}
-			// Already mounted at right location, wait for mount
-			return waitForMount(m.target, 30*time.Second)
-		} else {
-			// Stop and garbage collect the unit if automatic collection didn't work for some reason
-			conn.StopUnit(m.unitName, "replace", nil)
-			conn.ResetFailedUnit(m.unitName)
-		}
+	reuse, err := m.prepareUnit(ctx, bus)
+	if err != nil {
+		return err
+	}
+	if reuse {
+		// Already mounted at right location, wait for mount
+		return mountWait(m.target, 30*time.Second)
 	}
 	unitPath := unitDropInDir(m.unitName)
 	err = os.MkdirAll(unitPath, 0755)
@@ -191,11 +191,53 @@ func (m *systemdMount) start(conn *systemd.Conn) error {
 	if err != nil {
 		return fmt.Errorf("Error writing %v/50-StopProps.conf: %v", unitPath, err)
 	}
-	_, err = conn.StartTransientUnit(m.unitName, "replace", newProps, nil)
+	err = bus.startTransientUnit(ctx, m.unitName, newProps)
 	if err != nil {
 		return fmt.Errorf("Error starting systemd unit %s on host: %v", m.unitName, err)
 	}
-	return waitForMount(m.target, 30*time.Second)
+	return mountWait(m.target, 30*time.Second)
+}
+
+// prepareUnit looks for a loaded unit of the same name. It reports reuse when
+// the unit is active at m.target, fails when it is active elsewhere, and stops
+// and resets any other leftover so that the name can be started again. A unit
+// that is not loaded costs one call and is never loaded for the lookup.
+func (m *systemdMount) prepareUnit(ctx context.Context, bus *unitBus) (reuse bool, err error) {
+	for attempt := 0; ; attempt++ {
+		q, err := bus.listUnits(ctx, nil, []string{m.unitName})
+		if err != nil {
+			// As before for an unreadable unit: try to start it.
+			glog.Warningf("Unable to look up unit %s, starting it: %v", m.unitName, err)
+			return false, nil
+		}
+		u, loaded := q.units[m.unitName]
+		if !loaded || u.LoadState == "not-found" {
+			return false, nil
+		}
+		if s := u.ActiveState; s != "active" && s != "activating" && s != "reloading" {
+			// Stop and garbage collect the unit if automatic collection didn't work for some reason
+			bus.stopUnit(ctx, m.unitName)
+			bus.resetFailedUnit(ctx, m.unitName)
+			return false, nil
+		}
+		// Unit is already active
+		curPath, err := bus.execStartTarget(ctx, nil, m.unitName)
+		if err != nil {
+			glog.Warningf("Unable to read ExecStart of %s: %v", m.unitName, err)
+		}
+		if curPath == m.target {
+			return true, nil
+		}
+		if curPath == "" && attempt == 0 {
+			continue // the unit may have stopped since it was listed: look again
+		}
+		// FIXME This may mean that the same bucket&path are used for multiple PVs. Support it somehow
+		return false, fmt.Errorf(
+			"%v for volume %v is already mounted on host, but"+
+				" in a different directory. We want %v, but it's in %v",
+			m.label, m.volumeID, m.target, curPath,
+		)
+	}
 }
 
 // execStartTarget returns the last argument of a unit's ExecStart property: the
