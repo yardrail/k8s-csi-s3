@@ -1,10 +1,11 @@
 package mounter
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 
-	systemd "github.com/coreos/go-systemd/v22/dbus"
 	"github.com/golang/glog"
 
 	"github.com/yandex-cloud/k8s-csi-s3/pkg/s3"
@@ -98,12 +99,16 @@ func (geesefs *geesefsMounter) Mount(target, volumeID string) error {
 	if !useSystemd {
 		return geesefs.MountDirect(target, args)
 	}
-	conn, err := systemd.New()
-	if err != nil {
+	ctx := context.Background()
+	err := systemdAvailable(ctx, systemdBus)
+	if errors.Is(err, errNoSystemd) {
 		glog.Errorf("Failed to connect to systemd dbus service: %v, starting geesefs directly", err)
 		return geesefs.MountDirect(target, args)
 	}
-	defer conn.Close()
+	if err != nil {
+		// systemd is there but did not answer: don't start a mounter that dies with this container.
+		return fmt.Errorf("Failed to connect to systemd dbus service: %v", err)
+	}
 	// systemd is present
 	if err = copyBinary("/usr/bin/geesefs", containerPluginDir+"/geesefs"); err != nil {
 		return err
@@ -118,5 +123,5 @@ func (geesefs *geesefsMounter) Mount(target, volumeID string) error {
 		env:      []string{"AWS_ACCESS_KEY_ID=" + geesefs.accessKeyID, "AWS_SECRET_ACCESS_KEY=" + geesefs.secretAccessKey},
 		target:   target,
 	}
-	return unit.start(conn)
+	return unit.start(ctx, systemdBus)
 }

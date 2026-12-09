@@ -580,3 +580,25 @@ func (w *unitWatch) wake() {
 	default:
 	}
 }
+
+// stopUnit queues a stop job for a loaded unit. Errors are logged only: the
+// caller is clearing a leftover and StartTransientUnit reports what matters.
+func (b *unitBus) stopUnit(ctx context.Context, unitName string) {
+	if _, _, _, err := b.call(ctx, nil, callStopUnit, systemdObjectPath, managerIface+".StopUnit", unitName, "replace"); err != nil {
+		glog.V(4).Infof("StopUnit %s: %v", unitName, err)
+	}
+}
+
+func (b *unitBus) resetFailedUnit(ctx context.Context, unitName string) {
+	if _, _, _, err := b.call(ctx, nil, callResetFailedUnit, systemdObjectPath, managerIface+".ResetFailedUnit", unitName); err != nil {
+		glog.V(4).Infof("ResetFailedUnit %s: %v", unitName, err)
+	}
+}
+
+// startTransientUnit creates and starts a transient unit. It returns once the
+// start job is queued, not when it has finished.
+func (b *unitBus) startTransientUnit(ctx context.Context, unitName string, props []systemd.Property) error {
+	_, _, _, err := b.call(ctx, nil, callStartTransientUnit, systemdObjectPath, managerIface+".StartTransientUnit",
+		unitName, "replace", props, []systemd.PropertyCollection{})
+	return err
+}
