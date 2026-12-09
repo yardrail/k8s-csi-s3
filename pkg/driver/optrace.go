@@ -79,7 +79,8 @@ func (t *opTrace) set(key string, value interface{}) {
 
 // waitForUnit runs the wait-for-unit-stopped step and records its outcome: in
 // the summary, as the operation's mounter (when known) and in the unit wait
-// histogram.
+// histogram; how the stop was seen, the D-Bus calls it took and, for a
+// signalled stop, its phases, in the summary and the systemd metrics.
 func (t *opTrace) waitForUnit(volumeID, path string, timeout time.Duration) (mounter.UnitWait, error) {
 	var res mounter.UnitWait
 	err := t.step("wait_unit", func() error {
@@ -92,6 +93,20 @@ func (t *opTrace) waitForUnit(volumeID, path string, timeout time.Duration) (mou
 	}
 	t.set("unit_wait", res.Outcome)
 	t.set("released", res.Released)
+	if res.DetectedBy != "" {
+		t.set("detected_by", res.DetectedBy)
+		t.metrics.IncUnitWaitDetected(res.DetectedBy)
+	}
+	t.set("dbus_calls", res.DBusCalls)
+	t.set("dbus_max", seconds(res.DBusMaxCall))
+	if p := res.Phases; p != nil {
+		t.set("mounter_exit", seconds(p.MounterExit))
+		t.set("stop_post", seconds(p.StopPost))
+		t.set("detect_lag", seconds(p.Detect))
+		t.metrics.ObserveUnitStopPhase(res.Mounter, metrics.PhaseMounterExit, p.MounterExit)
+		t.metrics.ObserveUnitStopPhase(res.Mounter, metrics.PhaseStopPost, p.StopPost)
+		t.metrics.ObserveUnitStopPhase(res.Mounter, metrics.PhaseDetect, p.Detect)
+	}
 	t.metrics.ObserveUnitWait(res.Mounter, string(res.Outcome), t.stepDuration("wait_unit"))
 	return res, err
 }

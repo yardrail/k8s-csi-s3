@@ -54,6 +54,9 @@ func main() {
 		}()
 	}
 
+	// Recorded whether or not they are served, like the other metrics.
+	mounter.SetSystemdObserver(metrics.Default)
+
 	driver, err := driver.New(*nodeID, *endpoint)
 	if err != nil {
 		log.Fatal(err)
